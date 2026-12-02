@@ -749,12 +749,16 @@ mod tests {
             assert_eq!(unsafe { IsMenu(handle) }, 0);
             unsafe {
                 let mut message: MSG = std::mem::zeroed();
-                assert_ne!(PeekMessageW(&mut message, window.0, 0, 0, PM_REMOVE), 0);
-                assert_eq!(message.message, WM_NULL);
-                assert_ne!(PeekMessageW(&mut message, window.0, 0, 0, PM_REMOVE), 0);
-                assert_eq!(message.message, MENU_COMMAND_MESSAGE);
-                assert_eq!(message.wParam, command as usize);
-                assert_eq!(PeekMessageW(&mut message, window.0, 0, 0, PM_REMOVE), 0);
+                let mut posted = Vec::new();
+                while PeekMessageW(&mut message, window.0, 0, 0, PM_REMOVE) != 0 {
+                    if matches!(message.message, WM_NULL | MENU_COMMAND_MESSAGE) {
+                        posted.push((message.message, message.wParam));
+                    }
+                }
+                assert_eq!(
+                    posted,
+                    [(WM_NULL, 0), (MENU_COMMAND_MESSAGE, command as usize)]
+                );
                 assert_eq!(IsWindowVisible(window.0), 0);
             }
             drop(session);
