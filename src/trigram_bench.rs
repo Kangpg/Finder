@@ -27,7 +27,7 @@ fn completed_workload() {
         if mode=="scan" {index.trigrams=crate::trigram::Catalog::Unavailable(crate::trigram::Unavailable::Budget);}
         index.rebuild_order(None).unwrap();
         let build_ms=build.elapsed().as_secs_f64()*1000.;
-        let texts=["report_","한국문서","alpha_beta","0000042","not-present-xyz","report_ | 한국문서","item","it","ext:txt","regex:^report_"];
+        let texts=["report_","한국문서","alpha_beta","0000042","not-present-xyz","report_ | 한국문서","item","it","rp","한","42","ext:txt","regex:^report_"];
         let queries:Vec<_>=texts.iter().map(|s|Query::parse(s,false).unwrap()).collect();
         let mut digest=blake3::Hasher::new();
         let mut timings=vec![Vec::new();queries.len()];

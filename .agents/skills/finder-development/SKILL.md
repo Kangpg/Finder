@@ -15,6 +15,8 @@ The app uses egui/eframe. Read the installed pinned crate source when changing i
 
 For development-history and issue reports, reconcile dated VERIFICATION.md entries with current source and give each unresolved symptom an explicit closure criterion. Mark report-created issue IDs as local records rather than implying an external tracker exists. Verify Everything's official stable/beta documentation when comparing features: Everything also has x64 builds, so bitness alone is not a Finder advantage. Keep older measurements tied to their original workload and build rather than presenting them as current-release benchmarks.
 
+For filename-search changes, compare completed release builds with the same corpus, query sequence, worker count, result limits and result digest. The opt-in trigram_bench workload includes short literals that bypass trigram postings. Measure unobserved metadata separately from a metadata-populated sort, and label estimated index bytes and process peak working set separately.
+
 ## Keep row resources and freshness separate
 
 Search and index work use immutable snapshots and background lanes. Visible-row enrichment is independent of searches; avoid file/Shell I/O in row painting and avoid fetching display metadata for all returned rows before publishing results. Sorting may need metadata for all matching records to remain correct.

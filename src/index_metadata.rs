@@ -9,6 +9,8 @@ use std::{
 const SIZE: u8 = 1;
 const MODIFIED: u8 = 2;
 const ERROR: u8 = 4;
+const PAGE_LEN: usize = 256;
+type Page = Box<[OnceLock<Fact>; PAGE_LEN]>;
 #[derive(Debug, Clone, Copy)]
 struct Fact {
     size: u64,
@@ -17,28 +19,32 @@ struct Fact {
 }
 #[derive(Debug, Default)]
 pub(crate) struct Catalog {
-    slots: Vec<OnceLock<Fact>>,
+    len: usize,
+    pages: Vec<OnceLock<Page>>,
     errors: Mutex<Vec<(u32, crate::i18n::Message)>>,
 }
 // Each generation owns its cells. Retain known facts, then invalidate changed records during replay.
 impl Clone for Catalog {
     fn clone(&self) -> Self {
-        let slots = self.slots.clone();
+        let pages = self.pages.clone();
         let errors = self
             .errors
             .lock()
             .unwrap()
             .iter()
             .filter(|(id, _)| {
-                slots
-                    .get(*id as usize)
+                pages
+                    .get(*id as usize / PAGE_LEN)
+                    .and_then(OnceLock::get)
+                    .map(|page| &page[*id as usize % PAGE_LEN])
                     .and_then(OnceLock::get)
                     .is_some_and(|fact| fact.flags & ERROR != 0)
             })
             .cloned()
             .collect();
         Self {
-            slots,
+            len: self.len,
+            pages,
             errors: Mutex::new(errors),
         }
     }
@@ -49,36 +55,36 @@ impl Catalog {
             len <= crate::index::MAX_RECORDS,
             "Metadata exceeds the record budget"
         );
-        if len > self.slots.capacity() {
-            let capacity = self
-                .slots
-                .capacity()
-                .max(1024)
-                .saturating_mul(2)
-                .min(crate::index::MAX_RECORDS)
-                .max(len);
-            self.slots.try_reserve_exact(capacity - self.slots.len())?;
+        let count = len.div_ceil(PAGE_LEN);
+        if count > self.pages.len() {
+            self.pages.try_reserve(count - self.pages.len())?;
+            self.pages.resize_with(count, OnceLock::new);
         }
-        self.slots.resize_with(len, OnceLock::new);
+        self.len = self.len.max(len);
         Ok(())
     }
     pub fn clear(&mut self) {
-        for slot in &mut self.slots {
-            slot.take();
-        }
+        self.pages.clear();
+        self.len = 0;
         self.errors.get_mut().unwrap().clear();
     }
     pub fn clear_failures(&mut self) {
-        for slot in &mut self.slots {
-            if slot.get().is_some_and(|fact| fact.flags & ERROR != 0) {
-                slot.take();
+        for page in self.pages.iter_mut().filter_map(OnceLock::get_mut) {
+            for slot in page.iter_mut() {
+                if slot.get().is_some_and(|fact| fact.flags & ERROR != 0) {
+                    slot.take();
+                }
             }
         }
         self.errors.get_mut().unwrap().clear();
     }
     pub fn invalidate(&mut self, id: u32) {
-        if let Some(slot) = self.slots.get_mut(id as usize) {
-            slot.take();
+        if let Some(page) = self
+            .pages
+            .get_mut(id as usize / PAGE_LEN)
+            .and_then(OnceLock::get_mut)
+        {
+            page[id as usize % PAGE_LEN].take();
         }
         self.errors.get_mut().unwrap().retain(|(key, _)| *key != id);
     }
@@ -123,13 +129,22 @@ impl Catalog {
         }
     }
     pub fn cached(&self, id: u32) -> Option<Details> {
-        self.slots
-            .get(id as usize)?
+        let page = self.pages.get(id as usize / PAGE_LEN)?.get()?;
+        page[id as usize % PAGE_LEN]
             .get()
             .map(|fact| self.details(id, fact))
     }
+    fn slot(&self, id: u32) -> Option<&OnceLock<Fact>> {
+        let id = id as usize;
+        if id >= self.len {
+            return None;
+        }
+        let page = self.pages[id / PAGE_LEN]
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        Some(&page[id % PAGE_LEN])
+    }
     pub fn observe(&self, id: u32, read: impl FnOnce() -> Details) -> Details {
-        let Some(slot) = self.slots.get(id as usize) else {
+        let Some(slot) = self.slot(id) else {
             return Details {
                 size: None,
                 modified: None,
@@ -144,12 +159,18 @@ impl Catalog {
     }
     pub fn seed(&mut self, id: u32, details: Details) {
         self.invalidate(id);
-        if let Some(slot) = self.slots.get(id as usize) {
+        if let Some(slot) = self.slot(id) {
             let _ = slot.set(self.fact(id, details));
         }
     }
     pub fn memory_bytes(&self) -> usize {
-        self.slots.capacity() * std::mem::size_of::<OnceLock<Fact>>()
+        self.pages.capacity() * size_of::<OnceLock<Page>>()
+            + self
+                .pages
+                .iter()
+                .filter(|page| page.get().is_some())
+                .count()
+                * size_of::<[OnceLock<Fact>; PAGE_LEN]>()
             + self
                 .errors
                 .lock()
@@ -163,6 +184,30 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn untouched_pages_stay_unallocated_and_partial_page_checks_record_id() {
+        let mut catalog = Catalog::default();
+        let len = 1_000_001;
+        catalog.ensure_len(len).unwrap();
+        let empty_bytes = catalog.memory_bytes();
+        assert!(empty_bytes < 100_000);
+        let last = (len - 1) as u32;
+        assert!(catalog.cached(last).is_none());
+        assert!(catalog.observe(last + 1, || unreachable!()).error.is_some());
+        assert_eq!(catalog.memory_bytes(), empty_bytes);
+        catalog.observe(last, || Details {
+            size: Some(17),
+            modified: None,
+            error: None,
+        });
+        assert_eq!(catalog.cached(last).unwrap().size, Some(17));
+        assert_eq!(
+            catalog.memory_bytes() - empty_bytes,
+            size_of::<[OnceLock<Fact>; PAGE_LEN]>()
+        );
+        catalog.clear();
+        assert!(catalog.cached(last).is_none());
+    }
     #[test]
     fn concurrent_readers_share_one_observation_and_generations_own_invalidation() {
         use std::sync::{

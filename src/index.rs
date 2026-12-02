@@ -96,6 +96,33 @@ pub struct Record {
     fold_start: u32,
     fold_length: u32,
     pub alive: bool,
+    #[serde(skip)]
+    pub(crate) name_mask: NameMask,
+}
+
+// Fits in the x64 record's padding. Colliding bytes can only add candidates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NameMask(u16);
+
+impl Default for NameMask {
+    fn default() -> Self {
+        Self(u16::MAX) // A deserialized record is unrestricted until validated.
+    }
+}
+
+impl NameMask {
+    pub(crate) fn from_folded(bytes: &[u8]) -> Self {
+        let mut mask = 0;
+        for &byte in bytes {
+            let bit = if byte.is_ascii() { byte % 15 } else { 15 };
+            mask |= 1u16 << bit;
+        }
+        Self(mask)
+    }
+
+    pub(crate) fn contains(self, required: Self) -> bool {
+        self.0 & required.0 == required.0
+    }
 }
 impl Record {
     pub fn is_dir(&self) -> bool {
@@ -242,12 +269,16 @@ impl Index {
                 return Ok(false);
             }
             self.metadata.invalidate(id);
-            if row.parent == r.parent
-                && row.attributes == r.attributes
-                && self.raw_name(id) == row.name
-            {
-                self.records[id as usize].usn = row.usn;
-                return Ok(false);
+            if self.raw_name(id) == row.name {
+                let changed = row.parent != r.parent || row.attributes != r.attributes;
+                let r = &mut self.records[id as usize];
+                r.usn = row.usn;
+                r.parent = row.parent;
+                r.attributes = row.attributes;
+                if changed {
+                    self.locations = None;
+                }
+                return Ok(changed);
             }
         }
         if !self.by_frn.contains_key(&row.frn) {
@@ -271,11 +302,10 @@ impl Index {
             fold_start,
             fold_length,
             alive: true,
+            name_mask: NameMask::from_folded(&self.folded[fold_start as usize..]),
         };
         if let Some(&id) = self.by_frn.get(&row.frn) {
-            if self.raw_name(id) != row.name {
-                self.trigrams.changed(id);
-            }
+            self.trigrams.changed(id);
             self.records[id as usize] = record;
         } else {
             let id = self.records.len() as u32;
@@ -373,9 +403,13 @@ impl Index {
                 );
             }
         }
-        for (id, r) in self.records.iter().enumerate().filter(|(_, r)| r.alive) {
+        for id in 0..self.records.len() {
             if id % 256 == 0 {
                 crate::trigram::check(epoch)?;
+            }
+            let r = &self.records[id];
+            if !r.alive {
+                continue;
             }
             let name = self.raw_name(id as u32);
             ensure!(
@@ -394,6 +428,7 @@ impl Index {
                 "Snapshot folded name mismatch for {}",
                 r.frn
             );
+            self.records[id].name_mask = NameMask::from_folded(self.folded_name(id as u32));
         }
         self.metadata.clear();
         self.metadata.ensure_len(self.records.len())?;
@@ -794,6 +829,49 @@ mod tests {
             (expected.total, expected.ids),
             "query={query:?},order={order:?},limit={limit}"
         );
+    }
+    #[test]
+    fn filename_mask_survives_rename_snapshot_and_unicode_folding() {
+        use super::*;
+        let mut index = Index::new(
+            Source::Folder {
+                root: r"C:\mask".into(),
+            },
+            1,
+        );
+        for (n, name) in ["İstanbul.zip", "한글.DLL", "ABC", "ababa", "Kettle"]
+            .iter()
+            .enumerate()
+        {
+            index.upsert(&row(n as u64 + 2, 1, 1, 0, name, 0)).unwrap();
+        }
+        index.upsert(&row(4, 1, 2, 0, "XX42🙂", 0)).unwrap();
+        index.rebuild_order(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.reaidx");
+        crate::storage::save(&index, &path).unwrap();
+        for snapshot in [&index, &crate::storage::load(&path, None).unwrap()] {
+            for text in [
+                "i", "İ", "한", "글.d", "DLL", "xx", "42", "🙂", "k", "aba", "ABC",
+            ] {
+                let query = Query::parse(text, false).unwrap();
+                let expected: Vec<_> = snapshot
+                    .order
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        snapshot
+                            .name(id)
+                            .to_lowercase()
+                            .contains(&text.to_lowercase())
+                    })
+                    .collect();
+                let found = snapshot.search(&query, 100, None).unwrap();
+                assert_eq!(found.ids, expected, "{text}");
+                assert_eq!(found.total, expected.len(), "{text}");
+            }
+        }
+        assert_eq!(size_of::<Record>(), 48);
     }
     #[test]
     fn trigram_queries_match_complete_scan_counts_limits_and_every_sort() {

@@ -1,5 +1,5 @@
 use crate::filters::Filter;
-use crate::index::Index;
+use crate::index::{Index, NameMask};
 use anyhow::{Result, bail, ensure};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ enum Node {
 }
 #[derive(Debug)]
 enum Needle {
-    Literal(Vec<u8>),
+    Literal { bytes: Vec<u8>, mask: NameMask },
     Pattern(Regex),
 }
 impl Needle {
@@ -66,19 +66,21 @@ impl Needle {
                     .build()?,
             ))
         } else {
-            Ok(Self::Literal(
-                if case_sensitive {
-                    text.to_owned()
-                } else {
-                    text.to_lowercase()
-                }
-                .into_bytes(),
-            ))
+            let bytes = if case_sensitive {
+                text.to_owned()
+            } else {
+                text.to_lowercase()
+            }
+            .into_bytes();
+            Ok(Self::Literal {
+                mask: NameMask::from_folded(&bytes),
+                bytes,
+            })
         }
     }
     fn matches(&self, bytes: &[u8]) -> bool {
         match self {
-            Self::Literal(needle) => memchr::memmem::find(bytes, needle).is_some(),
+            Self::Literal { bytes: needle, .. } => memchr::memmem::find(bytes, needle).is_some(),
             Self::Pattern(pattern) => std::str::from_utf8(bytes).is_ok_and(|s| pattern.is_match(s)),
         }
     }
@@ -180,7 +182,7 @@ impl Node {
         use crate::trigram::Candidates;
         crate::trigram::check(epoch)?;
         Ok(match self {
-            Self::Name(Needle::Literal(needle)) => postings.literal(needle, cap),
+            Self::Name(Needle::Literal { bytes, .. }) => postings.literal(bytes, cap),
             Self::And(nodes) => {
                 let mut best = Candidates::All;
                 for node in nodes {
@@ -222,11 +224,13 @@ impl Node {
             Self::Directory(expected) => i.records[id as usize].is_dir() == *expected,
             Self::Filter(filter) => filter.matches(i, id),
             Self::Name(needle) => {
-                if case_sensitive || matches!(needle, Needle::Pattern(_)) {
-                    needle.matches(i.name(id).as_bytes())
-                } else {
-                    needle.matches(i.folded_name(id))
+                if let Needle::Literal { mask, .. } = needle
+                    && !case_sensitive
+                {
+                    return i.records[id as usize].name_mask.contains(*mask)
+                        && needle.matches(i.folded_name(id));
                 }
+                needle.matches(i.name(id).as_bytes())
             }
             Self::Path(needle) => i.path(id).is_ok_and(|p| {
                 let s = p.to_string_lossy();

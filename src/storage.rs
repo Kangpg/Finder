@@ -106,6 +106,7 @@ pub fn load(path: &Path, epoch: Option<(&std::sync::atomic::AtomicU64, u64)>) ->
         consumed == data.len(),
         "Unexpected trailing snapshot content"
     );
+    drop(data);
     index.validate(epoch)?;
     Ok(index)
 }
