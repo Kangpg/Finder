@@ -1586,6 +1586,7 @@ impl eframe::App for App {
         self.show(ui);
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        preserve_copy_path_shortcut(ctx, input);
         if self.reset_pointer {
             self.reset_pointer = false;
             input.events.insert(
@@ -1607,6 +1608,27 @@ impl eframe::App for App {
                 },
             );
             input.events.insert(2, egui::Event::PointerGone);
+        }
+    }
+}
+// The native backend collapses both Ctrl+C and Ctrl+Shift+C into Copy.
+// Recover the path shortcut before a later modifier release in the same frame.
+fn preserve_copy_path_shortcut(ctx: &egui::Context, input: &mut egui::RawInput) {
+    let mut modifiers = ctx.input(|i| i.modifiers);
+    for event in &mut input.events {
+        match event {
+            egui::Event::ModifiersChanged(next) => modifiers = *next,
+            egui::Event::WindowFocused(false) => modifiers = egui::Modifiers::NONE,
+            egui::Event::Copy if modifiers.ctrl && modifiers.shift => {
+                *event = egui::Event::Key {
+                    key: egui::Key::C,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                };
+            }
+            _ => {}
         }
     }
 }
@@ -2582,36 +2604,37 @@ mod tests {
             renderer.save(&ctx, out, [1120, 760], preview);
         }
     }
+    fn render_test_pane(
+        ctx: &egui::Context,
+        pane: &mut SearchPane,
+        prefs: &mut Preferences,
+        mut raw: egui::RawInput,
+    ) -> (Vec<Action>, egui::FullOutput) {
+        preserve_copy_path_shortcut(ctx, &mut raw);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            actions = pane.show(
+                ui,
+                PaneContext {
+                    pane: Pane::Left,
+                    focused: true,
+                    split: false,
+                    ready: true,
+                    index_busy: false,
+                    modal: false,
+                    file_drag: false,
+                    native_shell: false,
+                    index_location: String::new(),
+                },
+                prefs,
+            );
+        });
+        out.textures_delta.clear();
+        (actions, out)
+    }
+
     #[test]
     fn result_open_actions_keep_directory_intent_for_pointer_and_keyboard() {
-        use crate::search_pane::{Action, PaneContext};
-        fn render(
-            ctx: &egui::Context,
-            pane: &mut SearchPane,
-            prefs: &mut Preferences,
-            raw: egui::RawInput,
-        ) -> Vec<Action> {
-            let mut actions = Vec::new();
-            let mut out = ctx.run_ui(raw, |ui| {
-                actions = pane.show(
-                    ui,
-                    PaneContext {
-                        pane: Pane::Left,
-                        focused: true,
-                        split: false,
-                        ready: true,
-                        index_busy: false,
-                        modal: false,
-                        file_drag: false,
-                        native_shell: false,
-                        index_location: String::new(),
-                    },
-                    prefs,
-                );
-            });
-            out.textures_delta.clear();
-            actions
-        }
         for directory in [false, true] {
             let ctx = egui::Context::default();
             let mut app = fixture();
@@ -2619,32 +2642,88 @@ mod tests {
             let row = usize::from(directory);
             let expected = pane.view.as_ref().unwrap().rows[row].path.clone().unwrap();
             for _ in 0..3 {
-                render(&ctx, pane, &mut app.prefs, input(None));
+                render_test_pane(&ctx, pane, &mut app.prefs, input(None));
             }
             let pos = pane.row_hits[row].name.center();
             // Capture actions without submitting them to the native desktop service.
             let mut captured = Vec::new();
             for pressed in [true, false, true, false] {
-                captured.extend(render(
-                    &ctx,
-                    pane,
-                    &mut app.prefs,
-                    pointer(pos, Some(pressed)),
-                ));
+                captured.extend(
+                    render_test_pane(&ctx, pane, &mut app.prefs, pointer(pos, Some(pressed))).0,
+                );
             }
             assert!(captured.iter().any(|action| matches!(action,
                 Action::Job(Job::Open { path, directory: d }) if *d == directory && path == &expected)));
-            let actions = render(
+            let actions = render_test_pane(
                 &ctx,
                 pane,
                 &mut app.prefs,
                 input(Some((egui::Key::Enter, egui::Modifiers::NONE))),
             );
-            assert!(actions.iter().any(|action| matches!(action,
+            assert!(actions.0.iter().any(|action| matches!(action,
                 Action::Job(Job::Open { path, directory: d }) if *d == directory && path == &expected)));
         }
     }
 
+    #[test]
+    fn native_clipboard_commands_follow_result_and_query_focus() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let pane = &mut app.panes[0];
+        pane.query = "sample".into();
+        let mut render = |raw| render_test_pane(&ctx, pane, &mut app.prefs, raw);
+        let (_, out) = render(input(None));
+        let pos = text_rect(&out.shapes, "a.txt").center();
+        render(pointer(pos, None));
+        render(pointer(pos, Some(true)));
+        render(pointer(pos, Some(false)));
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let clipboard = |event, modifiers| {
+            let mut raw = input(None);
+            raw.events
+                .extend([egui::Event::ModifiersChanged(modifiers), event]);
+            raw
+        };
+        let (actions, _) = render(clipboard(egui::Event::Copy, ctrl));
+        assert!(
+            matches!(actions.as_slice(), [Action::Job(Job::CopyFiles { paths, cut: false, .. })]
+            if paths == &[PathBuf::from(r"C:\sample\a.txt")])
+        );
+
+        render(input(Some((egui::Key::A, ctrl))));
+        let paths = [
+            PathBuf::from(r"C:\sample\a.txt"),
+            PathBuf::from(r"C:\sample\folder"),
+        ];
+        for (event, expected_cut) in [(egui::Event::Copy, false), (egui::Event::Cut, true)] {
+            let (actions, _) = render(clipboard(event, ctrl));
+            assert!(
+                matches!(actions.as_slice(), [Action::Job(Job::CopyFiles { paths: selected, cut, .. })]
+                if selected == &paths && *cut == expected_cut)
+            );
+        }
+        let mut chord = clipboard(egui::Event::Copy, ctrl | egui::Modifiers::SHIFT);
+        chord.events.push(egui::Event::ModifiersChanged(ctrl));
+        let (actions, out) = render(chord);
+        assert!(actions.is_empty());
+        assert!(out.platform_output.commands.iter().any(|cmd|
+            matches!(cmd, egui::OutputCommand::CopyText(s) if s == "C:\\sample\\a.txt\r\nC:\\sample\\folder")));
+
+        render(input(Some((egui::Key::L, ctrl))));
+        render(input(Some((egui::Key::A, ctrl))));
+        let (actions, out) = render(clipboard(egui::Event::Copy, ctrl));
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, Action::Job(Job::CopyFiles { .. })))
+        );
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(s) if s == "sample"))
+        );
+    }
     #[test]
     fn result_size_header_and_values_share_the_left_edge_in_both_panes() {
         let ctx = egui::Context::default();

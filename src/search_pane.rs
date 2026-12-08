@@ -1291,16 +1291,24 @@ impl SearchPane {
                 {
                     self.selection.all(count);
                 }
-                if ui
-                    .ctx()
-                    .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C))
-                {
+                let (copy, cut) = ui.ctx().input_mut(|i| {
+                    let mut copy = i.consume_key(egui::Modifiers::CTRL, egui::Key::C);
+                    let mut cut = i.consume_key(egui::Modifiers::CTRL, egui::Key::X);
+                    // egui-winit emits clipboard commands instead of key presses.
+                    i.events.retain(|event| {
+                        match event {
+                            egui::Event::Copy => copy = true,
+                            egui::Event::Cut => cut = true,
+                            _ => return true,
+                        }
+                        false
+                    });
+                    (copy, cut)
+                });
+                if copy {
                     self.copy_files(false, &mut actions);
                 }
-                if ui
-                    .ctx()
-                    .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X))
-                {
+                if cut {
                     self.copy_files(true, &mut actions);
                 }
                 if ui

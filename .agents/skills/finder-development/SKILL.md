@@ -17,6 +17,8 @@ For development-history and issue reports, reconcile dated VERIFICATION.md entri
 
 For filename-search changes, compare completed release builds with the same corpus, query sequence, worker count, result limits and result digest. The opt-in trigram_bench workload includes short literals that bypass trigram postings. Measure unobserved metadata separately from a metadata-populated sort, and label estimated index bytes and process peak working set separately.
 
+For clipboard shortcut regressions, replay the clipboard events emitted by the pinned egui-winit backend. A synthetic key press alone misses Windows shortcut translation. Verify the action and selected paths after a row click and verify CopyText with the query focused, without writing to the user clipboard.
+
 ## Keep row resources and freshness separate
 
 Search and index work use immutable snapshots and background lanes. Visible-row enrichment is independent of searches; avoid file/Shell I/O in row painting and avoid fetching display metadata for all returned rows before publishing results. Sorting may need metadata for all matching records to remain correct.
