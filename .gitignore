@@ -2,6 +2,8 @@
 /artifacts/
 /data/
 /.codex/
+/.agents/skills/
+/.claude/skills/
 /.wix/
 *.reaidx
 *.tmp
